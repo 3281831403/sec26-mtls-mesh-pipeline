@@ -7,19 +7,23 @@ Contract
 ``lookup(kind, value, meter=None) -> {"n": int, "top": [str, ...]} | None``
     The stored counters, or ``None`` when the entry is absent.
 ``store(kind, value, stat, meter=None) -> None``
-    Stores ``stat``.
+    Stores ``stat``, evicting the least recently used entry past ``capacity``.
 ``peek(kind, value) -> dict | None``
     Reads without touching counters or metrics.
 ``clear() -> None``
 ``entries() -> [(kind, value, n, [rid, ...]), ...]``
-    Live entries.
+    Live entries, sorted by ``(kind, value)``.
 ``dump() -> bytes``
     Encoding of :meth:`entries`.
+
+``capacity=0`` disables the store entirely; ``capacity=1`` keeps only the
+most recently used entry.
 """
 
 from __future__ import annotations
 
-import json
+import zlib
+from collections import OrderedDict
 
 from .ingest import bump
 
@@ -33,32 +37,48 @@ class Cache:
 
     def __init__(self, index, capacity=DEFAULT_CAPACITY):
         self._index = index
-        self._capacity = max(1, int(capacity))
-        self._items = {}
+        self._capacity = max(0, int(capacity))
+        self._items = OrderedDict()
 
     def lookup(self, kind, value, meter=None):
         bump(meter, "query_ops")
-        slot = self._items.get(value)
+        if self._capacity <= 0:
+            bump(meter, "cache_misses")
+            return None
+        key = (kind, value)
+        slot = self._items.get(key)
         if slot is None:
             bump(meter, "cache_misses")
             return None
+        self._items.move_to_end(key)
         bump(meter, "cache_hits")
-        return slot["stat"]
+        return slot
 
     def store(self, kind, value, stat, meter=None):
-        self._items[value] = {"kind": kind, "stat": stat}
+        if self._capacity <= 0:
+            return
+        key = (kind, value)
+        # Keep our own copy so later index changes cannot alias the entry.
+        self._items[key] = {"n": int(stat["n"]), "top": list(stat.get("top", []))}
+        self._items.move_to_end(key)
+        while len(self._items) > self._capacity:
+            self._items.popitem(last=False)
 
     def peek(self, kind, value):
-        slot = self._items.get(value)
-        return None if slot is None else slot["stat"]
+        slot = self._items.get((kind, value))
+        return None if slot is None else {"n": slot["n"], "top": list(slot["top"])}
 
     def clear(self):
         self._items.clear()
 
     def entries(self):
-        return [(slot["kind"], value, slot["stat"]["n"], slot["stat"]["top"])
-                for value, slot in self._items.items()]
+        return [(kind, value, slot["n"], list(slot["top"]))
+                for (kind, value), slot in sorted(self._items.items())]
+
+    def body(self):
+        """Deterministic text of the live entries."""
+        return "\n".join("%s|%s|%d|%s" % (kind, value, n, ",".join(top))
+                         for kind, value, n, top in self.entries())
 
     def dump(self, meter=None):
-        payload = [[kind, value, n, top] for kind, value, n, top in self.entries()]
-        return HEADER + json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        return HEADER + zlib.compress(self.body().encode("utf-8"), 9)

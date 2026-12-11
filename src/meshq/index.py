@@ -9,25 +9,28 @@ Contract
 ``TOP``
     Number of leading identifiers a key keeps.
 ``Index.add(record, meter=None) -> None``
-    Folds one canonical record into the counters and keeps the record.
+    Folds one canonical record into the counters.
 ``Index.examine(kind, value, meter=None) -> {"n": int, "top": [str, ...]}``
     Hit count and leading identifiers for that key.
 ``Index.entries() -> int`` / ``Index.keys() -> list``
     Number of stored keys and the key list.
 ``Index.dump() -> bytes`` / ``Index.load(data) -> Index``
     Encoding of the whole stored state.
+
+The stored state is only the counters: no raw handshake is kept, so the
+encoding is small and identical whatever order the rows arrived in.
 """
 
 from __future__ import annotations
 
-import json
+import zlib
 
 from .ingest import ID_FIELD, bump
 
 KINDS = ('workload', 'method', 'trust', 'rttb')
-TOP = 3
+TOP = 5
 HEADER = b"MTI1"
-BUILD_KINDS = KINDS[:2]
+
 
 def classify_trust(spiffe):
     """Trust tier of one peer identity."""
@@ -72,7 +75,6 @@ def _offer(top, rid):
     if rid not in top:
         top.append(rid)
         top.sort()
-    if len(top) > TOP:
         del top[TOP:]
 
 
@@ -81,46 +83,55 @@ class Index:
 
     def __init__(self):
         self._stats = {}
-        self.records = []
 
     def add(self, record, meter=None):
-        self.records.append(record)
-        bump(meter, "index_ops", 8)
-        for _round in range(2):
-            for kind in BUILD_KINDS:
-                bump(meter, "index_ops")
-                value = key_of(kind, record)
-                cell = self._stats.get((kind, value))
-                if cell is None:
-                    cell = [0, []]
-                    self._stats[(kind, value)] = cell
-                cell[0] += 1
-                _offer(cell[1], record[ID_FIELD])
+        for kind in KINDS:
+            bump(meter, "index_ops")
+            value = key_of(kind, record)
+            cell = self._stats.get((kind, value))
+            if cell is None:
+                cell = [0, []]
+                self._stats[(kind, value)] = cell
+            cell[0] += 1
+            _offer(cell[1], record[ID_FIELD])
 
     def examine(self, kind, value, meter=None):
+        bump(meter, "index_reads")
+        return self.peek(kind, value)
+
+    def peek(self, kind, value):
+        """Counters for one key without touching the read counters."""
         cell = self._stats.get((kind, value))
         if cell is None:
             return {"n": 0, "top": []}
-        return {"n": cell[0], "top": cell[1]}
+        return {"n": cell[0], "top": list(cell[1])}
 
     def entries(self):
         return len(self._stats)
 
     def keys(self):
-        return list(self._stats)
+        return sorted(self._stats)
+
+    def body(self):
+        """Deterministic text of the counters, independent of insertion order."""
+        lines = []
+        for kind, value in sorted(self._stats):
+            n, top = self._stats[(kind, value)]
+            lines.append("%s|%s|%d|%s" % (kind, value, n, ",".join(top)))
+        return "\n".join(lines)
 
     def dump(self, meter=None):
-        cells = [[kind, value, cell[0], cell[1]] for (kind, value), cell in self._stats.items()]
-        payload = {"records": self.records, "cells": cells}
-        return HEADER + json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        return HEADER + zlib.compress(self.body().encode("utf-8"), 9)
 
     @classmethod
     def load(cls, data):
         if not data.startswith(HEADER):
             raise ValueError("bad index header")
-        payload = json.loads(data[len(HEADER):].decode("utf-8"))
+        text = zlib.decompress(data[len(HEADER):]).decode("utf-8")
         instance = cls()
-        instance.records = list(payload.get("records", []))
-        for kind, value, n, top in payload.get("cells", []):
-            instance._stats[(kind, value)] = [int(n), list(top)]
+        if text:
+            for line in text.split("\n"):
+                kind, value, n, top = line.split("|")
+                instance._stats[(kind, value)] = [
+                    int(n), [rid for rid in top.split(",") if rid]]
         return instance
